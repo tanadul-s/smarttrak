@@ -1,6 +1,7 @@
 from collections import deque
 
 import pytest
+import serial
 
 from smarttrak import (
     CommunicationTimeout,
@@ -8,7 +9,9 @@ from smarttrak import (
     FlowUnit,
     ProtocolError,
     SmartTrak,
+    SmartTrakError,
     StreamCommandWarning,
+    StreamingActiveError,
     StreamMode,
     ValveMode,
 )
@@ -143,7 +146,7 @@ def test_getters(device, method, command, result):
 @pytest.mark.parametrize("mode", [StreamMode.OFF, StreamMode.ECHO])
 def test_setters(device, method, value, command, wire_value, mode):
     device._serial.mode = mode
-    assert getattr(device, method)(value) is None
+    assert getattr(device, method)(value) is True
     assert device._serial.writes[-1] == build_packet("!" + command, wire_value)
 
 
@@ -157,7 +160,7 @@ def test_commands_without_values(device):
 
 
 def test_stream_mode(device):
-    device.set_stream_mode(StreamMode.ECHO)
+    assert device.set_stream_mode(StreamMode.ECHO) is True
     assert device._serial.writes[-1] == build_packet("!Strm", "Echo")
     assert device.get_stream_mode() == StreamMode.ECHO
 
@@ -169,7 +172,7 @@ def test_stream_restores_previous_mode(device, previous):
         assert next(readings) == 123.45
         with (
             pytest.warns(StreamCommandWarning, match="Command blocked"),
-            pytest.raises(RuntimeError),
+            pytest.raises(StreamingActiveError),
         ):
             device.get_flow()
     assert device._serial.mode == previous
@@ -225,29 +228,69 @@ def test_boolean_setpoint_is_not_numeric(device):
     assert device._serial.writes == []
 
 
-@pytest.mark.parametrize("operation", ["query", "write", "sync", "change_mode"])
-def test_commands_warn_and_do_not_send_during_stream(device, operation):
+@pytest.mark.parametrize("operation", ["query", "sync"])
+def test_read_commands_raise_during_stream(device, operation):
     with device.stream_flow():
         before = list(device._serial.writes)
-        commands = {
-            "query": device.get_version,
-            "write": lambda: device.set_setpoint_ram(200),
-            "sync": device.sync,
-            "change_mode": lambda: device.set_stream_mode(StreamMode.OFF),
-        }
+        command = {"query": device.get_version, "sync": device.sync}[operation]
         with (
             pytest.warns(StreamCommandWarning, match="Command blocked"),
-            pytest.raises(RuntimeError),
+            pytest.raises(StreamingActiveError),
         ):
-            commands[operation]()
+            command()
         assert device._serial.writes == before
+
+
+@pytest.mark.parametrize("operation", ["write", "change_mode"])
+def test_setters_warn_and_return_false_during_stream(device, operation):
+    with device.stream_flow() as readings:
+        before = list(device._serial.writes)
+        commands = {
+            "write": lambda: device.set_setpoint_ram(200),
+            "change_mode": lambda: device.set_stream_mode(StreamMode.OFF),
+        }
+        with pytest.warns(StreamCommandWarning, match="Command blocked"):
+            assert commands[operation]() is False
+        assert device._serial.writes == before
+        assert next(readings) == 123.45
 
 
 def test_write_warns_if_device_is_already_streaming(device):
     device._serial.mode = StreamMode.ON
-    with (
-        pytest.warns(StreamCommandWarning, match="Command blocked"),
-        pytest.raises(RuntimeError),
-    ):
-        device.set_setpoint_ram(200)
+    with pytest.warns(StreamCommandWarning, match="Command blocked"):
+        assert device.set_setpoint_ram(200) is False
     assert device._serial.writes == [build_packet("?Strm")]
+
+
+@pytest.mark.parametrize("failure", ["short", "exception"])
+def test_failed_write_returns_false(device, failure):
+    device.get_stream_mode()
+
+    def failed_write(packet):
+        if failure == "exception":
+            raise serial.SerialException("port disconnected")
+        return len(packet) - 1
+
+    device._serial.write = failed_write
+    assert device.set_setpoint_ram(200) is False
+    assert device._mode is None
+
+
+def test_failed_stream_mode_write_does_not_update_cached_mode(device):
+    device._serial.write = lambda packet: 0
+    assert device.set_stream_mode(StreamMode.ON) is False
+    assert device._mode is None
+
+
+def test_echo_timeout_raises_after_command_was_sent(device):
+    device._serial.mode = StreamMode.ECHO
+    device.get_stream_mode()
+    device._serial.read_until = lambda _: b""
+    with pytest.raises(CommunicationTimeout):
+        device.set_setpoint_ram(200)
+    assert device._serial.writes[-1] == build_packet("!Setr", "200")
+
+
+def test_stream_reports_failed_mode_restoration(device):
+    with pytest.raises(SmartTrakError, match="failed to restore"), device.stream_flow():
+        device._serial.write = lambda packet: 0
