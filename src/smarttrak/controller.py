@@ -1,0 +1,278 @@
+"""High-level, synchronous Smart-Trak controller API."""
+
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
+from math import isfinite
+from time import monotonic
+
+import serial
+
+from .enums import FlowUnit, StreamMode, ValveMode
+from .protocol import CommunicationTimeout, ProtocolError, build_packet, parse_packet
+
+
+class StreamCommandWarning(UserWarning):
+    """A command was blocked because flow streaming is active."""
+
+
+class SmartTrak:
+    """Communicate with one Smart-Trak 2.x device over an RS-232 serial port.
+
+    The object is synchronous and is not safe for concurrent use. Values use the
+    unit currently configured on the instrument. Flash-writing methods persist
+    settings and should be used deliberately.
+    """
+
+    def __init__(self, port: str, *, timeout: float = 1.0):
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        self.port = port
+        self.timeout = timeout
+        self._serial: serial.Serial | None = None
+        self._mode: StreamMode | None = None
+        self._streaming = False
+
+    def open(self) -> None:
+        """Open the serial connection, if it is not already open."""
+        if self._serial is None:
+            self._serial = serial.Serial(
+                self.port,
+                baudrate=9600,
+                bytesize=8,
+                parity=serial.PARITY_NONE,
+                stopbits=1,
+                timeout=self.timeout,
+                write_timeout=self.timeout,
+            )
+            self._mode = None
+
+    def close(self) -> None:
+        """Close the serial connection."""
+        if self._serial is not None:
+            self._serial.close()
+            self._serial = None
+            self._mode = None
+
+    def _connection(self) -> serial.Serial:
+        if self._serial is None:
+            raise RuntimeError("connection is closed; call open() first")
+        return self._serial
+
+    def _send(self, command: str, value: str = "") -> None:
+        connection = self._connection()
+        packet = build_packet(command, value)
+        if connection.write(packet) != len(packet):
+            raise ProtocolError("serial port did not write the complete packet")
+
+    def _receive(self, deadline: float) -> tuple[str, str]:
+        connection = self._connection()
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise CommunicationTimeout("timed out waiting for a response")
+        previous_timeout = connection.timeout
+        try:
+            connection.timeout = remaining
+            packet = connection.read_until(b"\r")
+        finally:
+            connection.timeout = previous_timeout
+        if not packet or not packet.endswith(b"\r"):
+            raise CommunicationTimeout("timed out waiting for a complete response")
+        return parse_packet(packet)
+
+    def _read_matching(self, name: str) -> str:
+        deadline = monotonic() + self.timeout
+        while True:
+            response, value = self._receive(deadline)
+            if response == name:
+                return value
+
+    @staticmethod
+    def _block_stream_command(message: str) -> None:
+        warnings.warn(f"Command blocked: {message}", StreamCommandWarning, stacklevel=3)
+        raise RuntimeError(message)
+
+    def _query(self, name: str) -> str:
+        if self._streaming:
+            self._block_stream_command(
+                "stop the flow stream before issuing other commands"
+            )
+        self._connection().reset_input_buffer()
+        self._send("?" + name)
+        return self._read_matching(name)
+
+    def _write(
+        self, name: str, value: str = "", *, response: str | None = None
+    ) -> None:
+        if self._streaming:
+            self._block_stream_command(
+                "stop the flow stream before issuing other commands"
+            )
+        mode = self._mode if self._mode is not None else self.get_stream_mode()
+        if mode == StreamMode.ON:
+            self._block_stream_command(
+                "turn streaming off before issuing a write command"
+            )
+        self._connection().reset_input_buffer()
+        self._send("!" + name, value)
+        # Echo mode acknowledges writes. Zero has no documented response.
+        if mode == StreamMode.ECHO and response is not None:
+            self._read_matching(response)
+
+    @staticmethod
+    def _number(value: float) -> str:
+        if isinstance(value, bool):
+            raise TypeError("value must be a non-negative finite number")
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation as exc:
+            raise ValueError("value must be a non-negative finite number") from exc
+        if not number.is_finite() or number < 0:
+            raise ValueError("value must be a non-negative finite number")
+        return format(number, "f")
+
+    @staticmethod
+    def _parse_number(value: str) -> float:
+        try:
+            result = float(value)
+        except ValueError as exc:
+            raise ProtocolError(f"invalid numeric response: {value!r}") from exc
+        if not isfinite(result):
+            raise ProtocolError(f"invalid numeric response: {value!r}")
+        return result
+
+    def get_flow(self) -> float:
+        return self._parse_number(self._query("Flow"))
+
+    def set_flow(self, value: float) -> None:
+        self._write("Flow", self._number(value), response="Flow")
+
+    def get_setpoint_flash_legacy(self) -> float:
+        """Read the legacy setpoint (Sinv)."""
+        return self._parse_number(self._query("Sinv"))
+
+    def set_setpoint_flash_legacy(self, value: float) -> None:
+        """Write the legacy flash setpoint; Sierra recommends set_setpoint_flash."""
+        self._write("Sinv", self._number(value), response="Sinv")
+
+    def get_setpoint_flash(self) -> float:
+        return self._parse_number(self._query("Setf"))
+
+    def set_setpoint_flash(self, value: float) -> None:
+        """Set the active setpoint and store it in flash."""
+        self._write("Setf", self._number(value), response="Setf")
+
+    def get_setpoint_ram(self) -> float:
+        return self._parse_number(self._query("Setr"))
+
+    def set_setpoint_ram(self, value: float) -> None:
+        """Set the active setpoint without writing it to flash."""
+        self._write("Setr", self._number(value), response="Sinv")
+
+    def get_unit(self) -> FlowUnit:
+        return self._parse_enum(FlowUnit, self._query("Unti"))
+
+    def set_unit(self, unit: FlowUnit) -> None:
+        self._write("Unti", str(FlowUnit(unit).value), response="Unti")
+
+    def get_valve_mode(self) -> ValveMode:
+        return self._parse_enum(ValveMode, self._query("Vlvi"))
+
+    def set_valve_mode(self, mode: ValveMode) -> None:
+        """Change the valve mode; this legacy command writes to flash."""
+        self._write("Vlvi", str(ValveMode(mode).value), response="Vlvi")
+
+    def get_gas_index(self) -> int:
+        value = self._parse_enum_int(self._query("Gasi"))
+        if not 1 <= value <= 10:
+            raise ProtocolError("gas index outside 1–10")
+        return value
+
+    def set_gas_index(self, index: int) -> None:
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or not 1 <= index <= 10
+        ):
+            raise ValueError("gas index must be an integer from 1 to 10")
+        self._write("Gasi", str(index), response="Gasi")
+
+    @staticmethod
+    def _parse_enum_int(value: str) -> int:
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise ProtocolError(f"invalid index response: {value!r}") from exc
+
+    @classmethod
+    def _parse_enum(cls, enum: type[FlowUnit] | type[ValveMode], value: str):
+        try:
+            return enum(cls._parse_enum_int(value))
+        except ValueError as exc:
+            raise ProtocolError(f"unknown {enum.__name__} value: {value!r}") from exc
+
+    def get_stream_mode(self) -> StreamMode:
+        value = self._query("Strm")
+        try:
+            self._mode = StreamMode(value)
+        except ValueError as exc:
+            raise ProtocolError(f"unknown stream mode: {value!r}") from exc
+        return self._mode
+
+    def set_stream_mode(self, mode: StreamMode) -> None:
+        if self._streaming:
+            self._block_stream_command("stop the flow stream before changing its mode")
+        mode = StreamMode(mode)
+        self._connection().reset_input_buffer()
+        self._send("!Strm", mode.value)
+        self._mode = mode
+
+    def get_version(self) -> str:
+        return self._query("Vern")
+
+    def get_serial_number(self) -> str:
+        return self._query("Srnm")
+
+    def sync(self) -> list[tuple[str, str]]:
+        """Return all sync events, including the final Sync event, in order."""
+        if self._streaming:
+            self._block_stream_command("stop the flow stream before synchronizing")
+        self._connection().reset_input_buffer()
+        self._send("?Sync")
+        deadline = monotonic() + self.timeout
+        events = []
+        while True:
+            event = self._receive(deadline)
+            events.append(event)
+            if event[0] == "Sync":
+                return events
+
+    def zero(self) -> None:
+        """Zero the meter: stop all flow and pressurize it with the operating gas first."""
+        self._write("Zero")
+
+    def reset_zero(self) -> None:
+        self._write("Rezr", response="Rezr")
+
+    @contextmanager
+    def stream_flow(self) -> Iterator[Iterator[float]]:
+        """Yield a blocking flow iterator and restore the prior mode on exit."""
+        if self._streaming:
+            self._block_stream_command("a flow stream is already active")
+        previous = self.get_stream_mode()
+        try:
+            # FLOW selects flow-only output. Select it before enabling streaming.
+            if previous == StreamMode.ON:
+                self.set_stream_mode(StreamMode.OFF)
+            self.get_flow()
+            self.set_stream_mode(StreamMode.ON)
+            self._streaming = True
+            yield self._flow_iterator()
+        finally:
+            self._streaming = False
+            self.set_stream_mode(previous)
+
+    def _flow_iterator(self) -> Iterator[float]:
+        while self._streaming:
+            yield self._parse_number(self._read_matching("Flow"))
