@@ -161,7 +161,10 @@ def test_commands_without_values(device):
 
 def test_stream_mode(device):
     assert device.set_stream_mode(StreamMode.ECHO) is True
-    assert device._serial.writes[-1] == build_packet("!Strm", "Echo")
+    assert device._serial.writes[-2:] == [
+        build_packet("!Strm", "Echo"),
+        build_packet("?Strm"),
+    ]
     assert device.get_stream_mode() == StreamMode.ECHO
 
 
@@ -176,7 +179,10 @@ def test_stream_restores_previous_mode(device, previous):
         ):
             device.get_flow()
     assert device._serial.mode == previous
-    assert device._serial.writes[-1] == build_packet("!Strm", previous.value)
+    assert device._serial.writes[-2:] == [
+        build_packet("!Strm", previous.value),
+        build_packet("?Strm"),
+    ]
 
 
 def test_stream_restores_after_exception(device):
@@ -264,28 +270,39 @@ def test_write_warns_if_device_is_already_streaming(device):
 
 @pytest.mark.parametrize("failure", ["short", "exception"])
 def test_failed_write_returns_false(device, failure):
-    device.get_stream_mode()
+    original_write = device._serial.write
 
     def failed_write(packet):
+        if packet.startswith(b"?Strm"):
+            return original_write(packet)
         if failure == "exception":
             raise serial.SerialException("port disconnected")
         return len(packet) - 1
 
     device._serial.write = failed_write
     assert device.set_setpoint_ram(200) is False
-    assert device._mode is None
 
 
-def test_failed_stream_mode_write_does_not_update_cached_mode(device):
+def test_failed_stream_mode_write_returns_false(device):
     device._serial.write = lambda packet: 0
     assert device.set_stream_mode(StreamMode.ON) is False
-    assert device._mode is None
 
 
 def test_echo_timeout_raises_after_command_was_sent(device):
     device._serial.mode = StreamMode.ECHO
-    device.get_stream_mode()
-    device._serial.read_until = lambda _: b""
+    original_read = device._serial.read_until
+    device._serial.read_until = lambda _: (
+        original_read(_) if device._serial.pending else b""
+    )
+    original_write = device._serial.write
+
+    def write_without_ack(packet):
+        result = original_write(packet)
+        if packet.startswith(b"!Setr"):
+            device._serial.pending.clear()
+        return result
+
+    device._serial.write = write_without_ack
     with pytest.raises(CommunicationTimeout):
         device.set_setpoint_ram(200)
     assert device._serial.writes[-1] == build_packet("!Setr", "200")
@@ -334,3 +351,61 @@ def test_corrupt_packet_after_synchronization_raises_crc_error(device):
     assert device._read_matching("Flow") == "123.45"
     with pytest.raises(CRCError):
         device._read_matching("Flow")
+
+
+def test_setter_checks_actual_mode_each_time(device):
+    assert device.get_stream_mode() == StreamMode.OFF
+    device._serial.mode = StreamMode.ON
+    with pytest.warns(StreamCommandWarning, match="Command blocked"):
+        assert device.set_setpoint_ram(200) is False
+    assert build_packet("!Setr", "200") not in device._serial.writes
+
+
+def test_mode_change_requires_matching_readback(device):
+    original_write = device._serial.write
+
+    def ignore_mode_change(packet):
+        if packet.startswith(b"!Strm"):
+            device._serial.writes.append(packet)
+            return len(packet)
+        return original_write(packet)
+
+    device._serial.write = ignore_mode_change
+    with pytest.raises(ProtocolError, match="device reported"):
+        device.set_stream_mode(StreamMode.ECHO)
+    assert device._serial.writes == [
+        build_packet("!Strm", "Echo"),
+        build_packet("?Strm"),
+    ]
+
+
+def test_mode_change_timeout_after_write_is_not_reported_as_false(device):
+    original_write = device._serial.write
+
+    def drop_mode_query_response(packet):
+        result = original_write(packet)
+        if packet.startswith(b"?Strm"):
+            device._serial.pending.clear()
+        return result
+
+    device._serial.write = drop_mode_query_response
+    with pytest.raises(CommunicationTimeout):
+        device.set_stream_mode(StreamMode.ECHO)
+    assert device._serial.writes == [
+        build_packet("!Strm", "Echo"),
+        build_packet("?Strm"),
+    ]
+
+
+def test_mode_readback_ignores_interleaved_flow_packets(device):
+    original_write = device._serial.write
+
+    def interleave_flow(packet):
+        result = original_write(packet)
+        if packet.startswith(b"?Strm"):
+            device._serial.pending.appendleft(response("Flow", "123.45"))
+        return result
+
+    device._serial.write = interleave_flow
+    assert device.set_stream_mode(StreamMode.ON) is True
+    assert device._serial.mode == StreamMode.ON

@@ -38,7 +38,6 @@ class SmartTrak:
         self.port = port
         self.timeout = timeout
         self._serial: serial.Serial | None = None
-        self._mode: StreamMode | None = None
         self._streaming = False
         self._receive_fragment = b""
         self._resynchronize = True
@@ -55,7 +54,6 @@ class SmartTrak:
                 timeout=self.timeout,
                 write_timeout=self.timeout,
             )
-            self._mode = None
             self._receive_fragment = b""
             self._resynchronize = True
 
@@ -64,7 +62,6 @@ class SmartTrak:
         if self._serial is not None:
             self._serial.close()
             self._serial = None
-            self._mode = None
             self._receive_fragment = b""
             self._resynchronize = True
 
@@ -140,7 +137,6 @@ class SmartTrak:
             self._reset_input()
             self._send("!" + name, value)
         except (serial.SerialException, ProtocolError):
-            self._mode = None
             return False
         return True
 
@@ -161,7 +157,7 @@ class SmartTrak:
                 "stop the flow stream before issuing other commands"
             )
             return False
-        mode = self._mode if self._mode is not None else self.get_stream_mode()
+        mode = self.get_stream_mode()
         if mode == StreamMode.ON:
             self._warn_blocked_write(
                 "turn streaming off before issuing a write command"
@@ -269,19 +265,28 @@ class SmartTrak:
     def get_stream_mode(self) -> StreamMode:
         value = self._query("Strm")
         try:
-            self._mode = StreamMode(value)
+            return StreamMode(value)
         except ValueError as exc:
             raise ProtocolError(f"unknown stream mode: {value!r}") from exc
-        return self._mode
 
     def set_stream_mode(self, mode: StreamMode) -> bool:
+        """Send a mode change and check the mode reported by the device.
+
+        Return False if blocked or the write fails. A readback error raises an
+        exception because the mode-change command may already have been sent.
+        """
         if self._streaming:
             self._warn_blocked_write("stop the flow stream before changing its mode")
             return False
         mode = StreamMode(mode)
         if not self._send_write("Strm", mode.value):
             return False
-        self._mode = mode
+        actual_mode = self.get_stream_mode()
+        if actual_mode != mode:
+            raise ProtocolError(
+                f"stream mode command was sent, but device reported "
+                f"{actual_mode.value!r} instead of {mode.value!r}"
+            )
         return True
 
     def get_version(self) -> str:
