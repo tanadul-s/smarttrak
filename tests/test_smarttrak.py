@@ -1,0 +1,253 @@
+from collections import deque
+
+import pytest
+
+from smarttrak import (
+    CommunicationTimeout,
+    CRCError,
+    FlowUnit,
+    ProtocolError,
+    SmartTrak,
+    StreamCommandWarning,
+    StreamMode,
+    ValveMode,
+)
+from smarttrak.protocol import build_packet, calculate_crc, parse_packet
+
+
+def response(name, value=""):
+    body = (name + value).encode("ascii")
+    return body + calculate_crc(body).to_bytes(2, "big") + b"\r"
+
+
+class FakeSerial:
+    def __init__(self, *args, **kwargs):
+        self.timeout = kwargs["timeout"]
+        self.writes = []
+        self.pending = deque()
+        self.mode = StreamMode.OFF
+        self.closed = False
+        self.values = {
+            "Flow": "123.45",
+            "Sinv": "5.0",
+            "Setf": "10.0",
+            "Setr": "20.0",
+            "Unti": "2",
+            "Vlvi": "1",
+            "Gasi": "1",
+            "Vern": "2.044",
+            "Srnm": "12345",
+        }
+
+    def reset_input_buffer(self):
+        self.pending.clear()
+
+    def write(self, packet):
+        self.writes.append(packet)
+        text = packet[:-3].decode("ascii")
+        command, name, value = text[0], text[1:5], text[5:]
+        if command == "?":
+            if name == "Sync":
+                self.pending.extend(
+                    [response("Vern", "2.044"), response("Gasi", "1"), response("Sync")]
+                )
+            else:
+                result = self.mode.value if name == "Strm" else self.values[name]
+                self.pending.append(response(name, result))
+        elif name == "Strm":
+            self.mode = StreamMode(value)
+        elif self.mode == StreamMode.ECHO and name != "Zero":
+            self.pending.append(response("Sinv" if name == "Setr" else name, value))
+        return len(packet)
+
+    def read_until(self, terminator):
+        if self.pending:
+            return self.pending.popleft()
+        if self.mode == StreamMode.ON:
+            return response("Flow", self.values["Flow"])
+        return b""
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def device(monkeypatch):
+    monkeypatch.setattr("smarttrak.controller.serial.Serial", FakeSerial)
+    mfc = SmartTrak("test")
+    mfc.open()
+    try:
+        yield mfc
+    finally:
+        mfc.close()
+
+
+def test_crc_published_example():
+    assert calculate_crc(b"Sinv2.000") == 0x8F55
+    assert b"Sinv2.000" + calculate_crc(b"Sinv2.000").to_bytes(
+        2, "big"
+    ) + b"\r" == bytes.fromhex("53 69 6e 76 32 2e 30 30 30 8f 55 0d")
+
+
+def test_crc_forbids_delimiters():
+    for n in range(1000):
+        crc = calculate_crc(str(n).encode()).to_bytes(2, "big")
+        assert not any(byte in (0, 13) for byte in crc)
+
+
+def test_packet_validation():
+    packet = response("Flow", "1.5")
+    assert parse_packet(packet) == ("Flow", "1.5")
+    with pytest.raises(CRCError):
+        parse_packet(packet[:-3] + b"\xff\xff\r")
+    with pytest.raises(ProtocolError):
+        parse_packet(b"Flow")
+    with pytest.raises(ValueError):
+        build_packet("!Setr", "1" * 20)
+    with pytest.raises(ValueError):
+        build_packet("!Setr", "1\r")
+
+
+@pytest.mark.parametrize(
+    ("method", "command", "result"),
+    [
+        ("get_flow", "Flow", 123.45),
+        ("get_setpoint_flash_legacy", "Sinv", 5.0),
+        ("get_setpoint_flash", "Setf", 10.0),
+        ("get_setpoint_ram", "Setr", 20.0),
+        ("get_unit", "Unti", FlowUnit.SCC_PER_MINUTE),
+        ("get_valve_mode", "Vlvi", ValveMode.AUTOMATIC),
+        ("get_gas_index", "Gasi", 1),
+        ("get_stream_mode", "Strm", StreamMode.OFF),
+        ("get_version", "Vern", "2.044"),
+        ("get_serial_number", "Srnm", "12345"),
+    ],
+)
+def test_getters(device, method, command, result):
+    assert getattr(device, method)() == result
+    assert device._serial.writes[-1] == build_packet("?" + command)
+
+
+@pytest.mark.parametrize(
+    ("method", "value", "command", "wire_value"),
+    [
+        ("set_flow", 12.5, "Flow", "12.5"),
+        ("set_setpoint_flash_legacy", 1, "Sinv", "1"),
+        ("set_setpoint_flash", 200.0, "Setf", "200.0"),
+        ("set_setpoint_ram", 200, "Setr", "200"),
+        ("set_unit", FlowUnit.SCC_PER_MINUTE, "Unti", "2"),
+        ("set_valve_mode", ValveMode.CLOSED, "Vlvi", "2"),
+        ("set_gas_index", 10, "Gasi", "10"),
+    ],
+)
+@pytest.mark.parametrize("mode", [StreamMode.OFF, StreamMode.ECHO])
+def test_setters(device, method, value, command, wire_value, mode):
+    device._serial.mode = mode
+    assert getattr(device, method)(value) is None
+    assert device._serial.writes[-1] == build_packet("!" + command, wire_value)
+
+
+def test_commands_without_values(device):
+    device.zero()
+    assert device._serial.writes[-1] == build_packet("!Zero")
+    device.reset_zero()
+    assert device._serial.writes[-1] == build_packet("!Rezr")
+    assert device.sync() == [("Vern", "2.044"), ("Gasi", "1"), ("Sync", "")]
+    assert device._serial.writes[-1] == build_packet("?Sync")
+
+
+def test_stream_mode(device):
+    device.set_stream_mode(StreamMode.ECHO)
+    assert device._serial.writes[-1] == build_packet("!Strm", "Echo")
+    assert device.get_stream_mode() == StreamMode.ECHO
+
+
+@pytest.mark.parametrize("previous", list(StreamMode))
+def test_stream_restores_previous_mode(device, previous):
+    device._serial.mode = previous
+    with device.stream_flow() as readings:
+        assert next(readings) == 123.45
+        with (
+            pytest.warns(StreamCommandWarning, match="Command blocked"),
+            pytest.raises(RuntimeError),
+        ):
+            device.get_flow()
+    assert device._serial.mode == previous
+    assert device._serial.writes[-1] == build_packet("!Strm", previous.value)
+
+
+def test_stream_restores_after_exception(device):
+    device._serial.mode = StreamMode.ECHO
+    with pytest.raises(RuntimeError, match="test error"), device.stream_flow():
+        raise RuntimeError("test error")
+    assert device._serial.mode == StreamMode.ECHO
+
+
+def test_response_errors(device):
+    device._serial.read_until = lambda _: b""
+    with pytest.raises(CommunicationTimeout):
+        device.get_flow()
+    device._serial.read_until = lambda _: response("Flow", "not-a-number")
+    with pytest.raises(ProtocolError):
+        device.get_flow()
+    device._serial.read_until = lambda _: response("Flow", "1e999")
+    with pytest.raises(ProtocolError):
+        device.get_flow()
+
+
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf")])
+def test_invalid_setpoint(device, value):
+    with pytest.raises(ValueError):
+        device.set_setpoint_ram(value)
+    assert device._serial.writes == []
+
+
+def test_invalid_index(device):
+    with pytest.raises(ValueError):
+        device.set_gas_index(11)
+    assert device._serial.writes == []
+
+
+def test_connection_lifecycle(monkeypatch):
+    monkeypatch.setattr("smarttrak.controller.serial.Serial", FakeSerial)
+    mfc = SmartTrak("test")
+    with pytest.raises(RuntimeError):
+        mfc.get_flow()
+    mfc.open()
+    connection = mfc._serial
+    mfc.close()
+    assert connection.closed
+
+
+def test_boolean_setpoint_is_not_numeric(device):
+    with pytest.raises(TypeError):
+        device.set_setpoint_ram(True)
+    assert device._serial.writes == []
+
+
+@pytest.mark.parametrize("operation", ["query", "write", "sync", "change_mode"])
+def test_commands_warn_and_do_not_send_during_stream(device, operation):
+    with device.stream_flow():
+        before = list(device._serial.writes)
+        commands = {
+            "query": device.get_version,
+            "write": lambda: device.set_setpoint_ram(200),
+            "sync": device.sync,
+            "change_mode": lambda: device.set_stream_mode(StreamMode.OFF),
+        }
+        with (
+            pytest.warns(StreamCommandWarning, match="Command blocked"),
+            pytest.raises(RuntimeError),
+        ):
+            commands[operation]()
+        assert device._serial.writes == before
+
+
+def test_write_warns_if_device_is_already_streaming(device):
+    device._serial.mode = StreamMode.ON
+    with (
+        pytest.warns(StreamCommandWarning, match="Command blocked"),
+        pytest.raises(RuntimeError),
+    ):
+        device.set_setpoint_ram(200)
+    assert device._serial.writes == [build_packet("?Strm")]
