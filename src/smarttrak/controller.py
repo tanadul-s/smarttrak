@@ -10,7 +10,14 @@ from time import monotonic
 import serial
 
 from .enums import FlowUnit, StreamMode, ValveMode
-from .protocol import CommunicationTimeout, ProtocolError, build_packet, parse_packet
+from .protocol import (
+    CommunicationTimeout,
+    ProtocolError,
+    SmartTrakError,
+    StreamingActiveError,
+    build_packet,
+    parse_packet,
+)
 
 
 class StreamCommandWarning(UserWarning):
@@ -91,7 +98,20 @@ class SmartTrak:
     @staticmethod
     def _block_stream_command(message: str) -> None:
         warnings.warn(f"Command blocked: {message}", StreamCommandWarning, stacklevel=3)
-        raise RuntimeError(message)
+        raise StreamingActiveError(message)
+
+    @staticmethod
+    def _warn_blocked_write(message: str) -> None:
+        warnings.warn(f"Command blocked: {message}", StreamCommandWarning, stacklevel=3)
+
+    def _send_write(self, name: str, value: str) -> bool:
+        try:
+            self._connection().reset_input_buffer()
+            self._send("!" + name, value)
+        except (serial.SerialException, ProtocolError):
+            self._mode = None
+            return False
+        return True
 
     def _query(self, name: str) -> str:
         if self._streaming:
@@ -104,21 +124,24 @@ class SmartTrak:
 
     def _write(
         self, name: str, value: str = "", *, response: str | None = None
-    ) -> None:
+    ) -> bool:
         if self._streaming:
-            self._block_stream_command(
+            self._warn_blocked_write(
                 "stop the flow stream before issuing other commands"
             )
+            return False
         mode = self._mode if self._mode is not None else self.get_stream_mode()
         if mode == StreamMode.ON:
-            self._block_stream_command(
+            self._warn_blocked_write(
                 "turn streaming off before issuing a write command"
             )
-        self._connection().reset_input_buffer()
-        self._send("!" + name, value)
+            return False
+        if not self._send_write(name, value):
+            return False
         # Echo mode acknowledges writes. Zero has no documented response.
         if mode == StreamMode.ECHO and response is not None:
             self._read_matching(response)
+        return True
 
     @staticmethod
     def _number(value: float) -> str:
@@ -145,43 +168,43 @@ class SmartTrak:
     def get_flow(self) -> float:
         return self._parse_number(self._query("Flow"))
 
-    def set_flow(self, value: float) -> None:
-        self._write("Flow", self._number(value), response="Flow")
+    def set_flow(self, value: float) -> bool:
+        return self._write("Flow", self._number(value), response="Flow")
 
     def get_setpoint_flash_legacy(self) -> float:
         """Read the legacy setpoint (Sinv)."""
         return self._parse_number(self._query("Sinv"))
 
-    def set_setpoint_flash_legacy(self, value: float) -> None:
+    def set_setpoint_flash_legacy(self, value: float) -> bool:
         """Write the legacy flash setpoint; Sierra recommends set_setpoint_flash."""
-        self._write("Sinv", self._number(value), response="Sinv")
+        return self._write("Sinv", self._number(value), response="Sinv")
 
     def get_setpoint_flash(self) -> float:
         return self._parse_number(self._query("Setf"))
 
-    def set_setpoint_flash(self, value: float) -> None:
+    def set_setpoint_flash(self, value: float) -> bool:
         """Set the active setpoint and store it in flash."""
-        self._write("Setf", self._number(value), response="Setf")
+        return self._write("Setf", self._number(value), response="Setf")
 
     def get_setpoint_ram(self) -> float:
         return self._parse_number(self._query("Setr"))
 
-    def set_setpoint_ram(self, value: float) -> None:
+    def set_setpoint_ram(self, value: float) -> bool:
         """Set the active setpoint without writing it to flash."""
-        self._write("Setr", self._number(value), response="Sinv")
+        return self._write("Setr", self._number(value), response="Sinv")
 
     def get_unit(self) -> FlowUnit:
         return self._parse_enum(FlowUnit, self._query("Unti"))
 
-    def set_unit(self, unit: FlowUnit) -> None:
-        self._write("Unti", str(FlowUnit(unit).value), response="Unti")
+    def set_unit(self, unit: FlowUnit) -> bool:
+        return self._write("Unti", str(FlowUnit(unit).value), response="Unti")
 
     def get_valve_mode(self) -> ValveMode:
         return self._parse_enum(ValveMode, self._query("Vlvi"))
 
-    def set_valve_mode(self, mode: ValveMode) -> None:
+    def set_valve_mode(self, mode: ValveMode) -> bool:
         """Change the valve mode; this legacy command writes to flash."""
-        self._write("Vlvi", str(ValveMode(mode).value), response="Vlvi")
+        return self._write("Vlvi", str(ValveMode(mode).value), response="Vlvi")
 
     def get_gas_index(self) -> int:
         value = self._parse_enum_int(self._query("Gasi"))
@@ -189,14 +212,14 @@ class SmartTrak:
             raise ProtocolError("gas index outside 1–10")
         return value
 
-    def set_gas_index(self, index: int) -> None:
+    def set_gas_index(self, index: int) -> bool:
         if (
             isinstance(index, bool)
             or not isinstance(index, int)
             or not 1 <= index <= 10
         ):
             raise ValueError("gas index must be an integer from 1 to 10")
-        self._write("Gasi", str(index), response="Gasi")
+        return self._write("Gasi", str(index), response="Gasi")
 
     @staticmethod
     def _parse_enum_int(value: str) -> int:
@@ -220,13 +243,15 @@ class SmartTrak:
             raise ProtocolError(f"unknown stream mode: {value!r}") from exc
         return self._mode
 
-    def set_stream_mode(self, mode: StreamMode) -> None:
+    def set_stream_mode(self, mode: StreamMode) -> bool:
         if self._streaming:
-            self._block_stream_command("stop the flow stream before changing its mode")
+            self._warn_blocked_write("stop the flow stream before changing its mode")
+            return False
         mode = StreamMode(mode)
-        self._connection().reset_input_buffer()
-        self._send("!Strm", mode.value)
+        if not self._send_write("Strm", mode.value):
+            return False
         self._mode = mode
+        return True
 
     def get_version(self) -> str:
         return self._query("Vern")
@@ -248,12 +273,12 @@ class SmartTrak:
             if event[0] == "Sync":
                 return events
 
-    def zero(self) -> None:
+    def zero(self) -> bool:
         """Zero the meter: stop all flow and pressurize it with the operating gas first."""
-        self._write("Zero")
+        return self._write("Zero")
 
-    def reset_zero(self) -> None:
-        self._write("Rezr", response="Rezr")
+    def reset_zero(self) -> bool:
+        return self._write("Rezr", response="Rezr")
 
     @contextmanager
     def stream_flow(self) -> Iterator[Iterator[float]]:
@@ -263,15 +288,17 @@ class SmartTrak:
         previous = self.get_stream_mode()
         try:
             # FLOW selects flow-only output. Select it before enabling streaming.
-            if previous == StreamMode.ON:
-                self.set_stream_mode(StreamMode.OFF)
+            if previous == StreamMode.ON and not self.set_stream_mode(StreamMode.OFF):
+                raise SmartTrakError("failed to disable streaming")
             self.get_flow()
-            self.set_stream_mode(StreamMode.ON)
+            if not self.set_stream_mode(StreamMode.ON):
+                raise SmartTrakError("failed to enable streaming")
             self._streaming = True
             yield self._flow_iterator()
         finally:
             self._streaming = False
-            self.set_stream_mode(previous)
+            if not self.set_stream_mode(previous):
+                raise SmartTrakError("failed to restore the previous stream mode")
 
     def _flow_iterator(self) -> Iterator[float]:
         while self._streaming:

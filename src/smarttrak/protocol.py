@@ -5,6 +5,10 @@ class SmartTrakError(Exception):
     """Base exception for Smart-Trak communication errors."""
 
 
+class StreamingActiveError(SmartTrakError, RuntimeError):
+    """A command could not be sent while streaming was active."""
+
+
 class ProtocolError(SmartTrakError):
     """A packet is malformed or contains an invalid value."""
 

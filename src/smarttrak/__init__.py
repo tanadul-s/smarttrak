@@ -2,7 +2,13 @@
 
 from .controller import SmartTrak, StreamCommandWarning
 from .enums import FlowUnit, StreamMode, ValveMode
-from .protocol import CommunicationTimeout, CRCError, ProtocolError, SmartTrakError
+from .protocol import (
+    CommunicationTimeout,
+    CRCError,
+    ProtocolError,
+    SmartTrakError,
+    StreamingActiveError,
+)
 
 __all__ = [
     "CRCError",
@@ -13,5 +19,6 @@ __all__ = [
     "SmartTrakError",
     "StreamCommandWarning",
     "StreamMode",
+    "StreamingActiveError",
     "ValveMode",
 ]
