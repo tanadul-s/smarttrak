@@ -294,3 +294,43 @@ def test_echo_timeout_raises_after_command_was_sent(device):
 def test_stream_reports_failed_mode_restoration(device):
     with pytest.raises(SmartTrakError, match="failed to restore"), device.stream_flow():
         device._serial.write = lambda packet: 0
+
+
+def test_query_recovers_when_reset_cuts_stream_packet(device):
+    connection = device._serial
+    original_write = connection.write
+
+    def write_with_in_flight_packet_tail(packet):
+        result = original_write(packet)
+        connection.pending.appendleft(b"packet-tail\r")
+        return result
+
+    connection.write = write_with_in_flight_packet_tail
+    assert device.get_version() == "2.044"
+
+
+def test_partial_frame_survives_timeout(device):
+    packet = response("Flow", "123.45")
+    chunks = deque([packet[:5], packet[5:]])
+    device._serial.read_until = lambda _: chunks.popleft()
+
+    with pytest.raises(CommunicationTimeout):
+        device._read_matching("Flow")
+    assert device._read_matching("Flow") == "123.45"
+
+
+def test_invalid_first_packet_is_reported_when_no_valid_packet_follows(device):
+    packet = response("Flow", "123.45")
+    chunks = deque([packet[:-3] + b"\xff\xff\r", b""])
+    device._serial.read_until = lambda _: chunks.popleft()
+    with pytest.raises(CRCError):
+        device.get_flow()
+
+
+def test_corrupt_packet_after_synchronization_raises_crc_error(device):
+    packet = response("Flow", "123.45")
+    chunks = deque([packet, packet[:-3] + b"\xff\xff\r"])
+    device._serial.read_until = lambda _: chunks.popleft()
+    assert device._read_matching("Flow") == "123.45"
+    with pytest.raises(CRCError):
+        device._read_matching("Flow")

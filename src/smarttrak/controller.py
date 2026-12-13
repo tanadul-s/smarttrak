@@ -40,6 +40,8 @@ class SmartTrak:
         self._serial: serial.Serial | None = None
         self._mode: StreamMode | None = None
         self._streaming = False
+        self._receive_fragment = b""
+        self._resynchronize = True
 
     def open(self) -> None:
         """Open the serial connection, if it is not already open."""
@@ -54,6 +56,8 @@ class SmartTrak:
                 write_timeout=self.timeout,
             )
             self._mode = None
+            self._receive_fragment = b""
+            self._resynchronize = True
 
     def close(self) -> None:
         """Close the serial connection."""
@@ -61,6 +65,8 @@ class SmartTrak:
             self._serial.close()
             self._serial = None
             self._mode = None
+            self._receive_fragment = b""
+            self._resynchronize = True
 
     def _connection(self) -> serial.Serial:
         if self._serial is None:
@@ -73,7 +79,14 @@ class SmartTrak:
         if connection.write(packet) != len(packet):
             raise ProtocolError("serial port did not write the complete packet")
 
-    def _receive(self, deadline: float) -> tuple[str, str]:
+    def _reset_input(self) -> None:
+        """Discard queued input; the next bytes might begin mid-packet."""
+        self._connection().reset_input_buffer()
+        self._receive_fragment = b""
+        self._resynchronize = True
+
+    def _read_packet(self, deadline: float) -> tuple[str, str]:
+        """Read one packet, retaining incomplete bytes across timeouts."""
         connection = self._connection()
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -81,12 +94,30 @@ class SmartTrak:
         previous_timeout = connection.timeout
         try:
             connection.timeout = remaining
-            packet = connection.read_until(b"\r")
+            chunk = connection.read_until(b"\r")
         finally:
             connection.timeout = previous_timeout
-        if not packet or not packet.endswith(b"\r"):
+        packet = self._receive_fragment + chunk
+        if not packet.endswith(b"\r"):
+            self._receive_fragment = packet
             raise CommunicationTimeout("timed out waiting for a complete response")
+        self._receive_fragment = b""
         return parse_packet(packet)
+
+    def _receive(self, deadline: float) -> tuple[str, str]:
+        try:
+            result = self._read_packet(deadline)
+        except ProtocolError as first_error:
+            if not self._resynchronize:
+                raise
+            # A buffer reset or connection mid-stream can leave one packet tail.
+            self._resynchronize = False
+            try:
+                return self._read_packet(deadline)
+            except CommunicationTimeout:
+                raise first_error from None
+        self._resynchronize = False
+        return result
 
     def _read_matching(self, name: str) -> str:
         deadline = monotonic() + self.timeout
@@ -106,7 +137,7 @@ class SmartTrak:
 
     def _send_write(self, name: str, value: str) -> bool:
         try:
-            self._connection().reset_input_buffer()
+            self._reset_input()
             self._send("!" + name, value)
         except (serial.SerialException, ProtocolError):
             self._mode = None
@@ -118,7 +149,7 @@ class SmartTrak:
             self._block_stream_command(
                 "stop the flow stream before issuing other commands"
             )
-        self._connection().reset_input_buffer()
+        self._reset_input()
         self._send("?" + name)
         return self._read_matching(name)
 
@@ -263,7 +294,7 @@ class SmartTrak:
         """Return all sync events, including the final Sync event, in order."""
         if self._streaming:
             self._block_stream_command("stop the flow stream before synchronizing")
-        self._connection().reset_input_buffer()
+        self._reset_input()
         self._send("?Sync")
         deadline = monotonic() + self.timeout
         events = []
