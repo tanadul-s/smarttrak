@@ -26,7 +26,7 @@ finally:
     mfc.close()
 ```
 
-Hardware-check examples (replace the port with your own):
+Run the hardware-check examples in order, replacing the port with your own:
 
 ```bash
 uv run python examples/01_read_firmware.py /dev/ttyUSB0
