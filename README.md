@@ -18,8 +18,10 @@ mfc.open()
 try:
     print(mfc.get_version())
     print(mfc.get_flow())
-    mfc.set_setpoint_ram(200)  # Uses the unit configured on the meter.
-    print(mfc.get_setpoint_ram())
+    if mfc.set_setpoint_ram(200):  # Uses the unit configured on the meter.
+        print(mfc.get_setpoint_ram())
+    else:
+        print("Setpoint command was not sent completely")
 finally:
     mfc.close()
 ```
@@ -35,7 +37,7 @@ uv run python examples/04_set_ram_setpoint.py /dev/ttyUSB0 200
 
 Run the firmware query first to check communication. The status example queries all available getters and prints synchronization events; its flow query selects flow as streaming data if streaming is active. The streaming example changes the stream mode; stop it with Ctrl+C. The setpoint example changes the active setpoint in RAM and can change physical flow: confirm the gas, unit, full-scale range, and operating conditions first. No example writes a setpoint to flash. These examples are for hardware checks and have not yet been verified on a device.
 
-The stream context restores the previous stream mode on exit. Selecting flow for streaming changes the selected stream data; the previous data selection is not restored. Use one controller object from one thread at a time. A stream occupies its connection until the context exits. Attempts to issue a blocked command raise `RuntimeError` and emit `StreamCommandWarning`; the blocked command is not sent. Setters send commands without reading the setting back; in Echo mode documented acknowledgments are consumed. Query a getter separately to check a setting. The controller checks the current mode before ordinary writes and rejects them while streaming is on; change the mode explicitly first.
+The stream context restores the previous stream mode on exit. Selecting flow for streaming changes the selected stream data; the previous data selection is not restored. Use one controller object from one thread at a time. A stream occupies its connection until the context exits. A blocked setter emits `StreamCommandWarning` and returns `False`; blocked getters raise `StreamingActiveError`. Setters return `True` when the serial port reports the complete command written and `False` when blocked or the write fails. A failed write may have sent part of a command, so the device state can be uncertain. `True` does not confirm that the device applied the setting: use a getter to read it back. Invalid input and other communication failures can still raise exceptions. Setters do not automatically read the setting back; in Echo mode documented acknowledgments are consumed. In Echo mode a missing or invalid acknowledgment raises an exception even if the command was written. The controller checks the current mode before ordinary writes and rejects them while streaming is on; change the mode explicitly first.
 
 Setters accept ordinary `int` or `float` values. The values are in the device's configured units, which can be queried with `get_unit()`. Gas selection uses indexes 1–10: the supplied document does not define a fixed mapping from indexes to gas names, so do not assume an index identifies nitrogen without checking the instrument configuration. Check the gas calibration and full-scale range before setting a flow. The library does not enforce a device-specific maximum. `set_setpoint_flash()`, the legacy `set_setpoint_flash_legacy()`, and `set_valve_mode()` write to flash. Sierra recommends the flash/RAM setpoint commands over the legacy setpoint command and newer valve commands over the legacy valve command; the supplied document does not specify the wire commands for newer valve alternatives. Other settings may also be persistent: consult the instrument documentation before changing them. Zeroing requires all flow to be stopped and the unit pressurized with the operating gas.
 
