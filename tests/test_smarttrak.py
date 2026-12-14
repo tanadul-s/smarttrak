@@ -61,6 +61,8 @@ class FakeSerial:
             self.mode = StreamMode(value)
         elif self.mode == StreamMode.ECHO and name != "Zero":
             self.pending.append(response("Sinv" if name == "Setr" else name, value))
+        elif self.mode == StreamMode.ON and name == "Setr":
+            self.pending.append(response("Sinv", value))
         return len(packet)
 
     def read_until(self, terminator):
@@ -250,25 +252,52 @@ def test_read_commands_raise_during_stream(device, operation):
         assert device._serial.writes == before
 
 
-@pytest.mark.parametrize("operation", ["write", "change_mode"])
-def test_setters_warn_and_return_false_during_stream(device, operation):
+def test_changing_mode_warns_and_returns_false_during_stream(device):
     with device.stream_flow() as readings:
         before = list(device._serial.writes)
-        commands = {
-            "write": lambda: device.set_setpoint_ram(200),
-            "change_mode": lambda: device.set_stream_mode(StreamMode.OFF),
-        }
         with pytest.warns(StreamCommandWarning, match="Command blocked"):
-            assert commands[operation]() is False
+            assert device.set_stream_mode(StreamMode.OFF) is False
         assert device._serial.writes == before
         assert next(readings) == 123.45
 
 
-def test_write_warns_if_device_is_already_streaming(device):
+def test_write_when_device_is_already_streaming(device):
     device._serial.mode = StreamMode.ON
-    with pytest.warns(StreamCommandWarning, match="Command blocked"):
-        assert device.set_setpoint_ram(200) is False
-    assert device._serial.writes == [build_packet("?Strm")]
+    assert device.set_setpoint_ram(200) is True
+    assert device._serial.writes == [
+        build_packet("?Strm"),
+        build_packet("!Setr", "200"),
+    ]
+
+
+def test_write_during_stream_waits_for_response_and_continues(device):
+    with device.stream_flow() as readings:
+        connection = device._serial
+        connection.pending.append(response("Flow", "201"))
+        before = list(connection.writes)
+        assert device.set_setpoint_ram(200) is True
+        assert connection.writes[len(before) :] == [build_packet("!Setr", "200")]
+        assert next(readings) == 123.45
+
+
+def test_ram_write_stream_timeout_is_reported_after_sending(device):
+    device._serial.mode = StreamMode.ON
+    original_write = device._serial.write
+    original_read = device._serial.read_until
+
+    def write_without_ack(packet):
+        result = original_write(packet)
+        if packet.startswith(b"!Setr"):
+            device._serial.pending.clear()
+        return result
+
+    device._serial.write = write_without_ack
+    device._serial.read_until = lambda end: (
+        original_read(end) if device._serial.pending else b""
+    )
+    with pytest.raises(CommunicationTimeout):
+        device.set_setpoint_ram(200)
+    assert device._serial.writes[-1] == build_packet("!Setr", "200")
 
 
 @pytest.mark.parametrize("failure", ["short", "exception"])
@@ -359,9 +388,11 @@ def test_corrupt_packet_after_synchronization_raises_crc_error(device):
 def test_setter_checks_actual_mode_each_time(device):
     assert device.get_stream_mode() == StreamMode.OFF
     device._serial.mode = StreamMode.ON
-    with pytest.warns(StreamCommandWarning, match="Command blocked"):
-        assert device.set_setpoint_ram(200) is False
-    assert build_packet("!Setr", "200") not in device._serial.writes
+    assert device.set_setpoint_ram(200) is True
+    assert device._serial.writes[-2:] == [
+        build_packet("?Strm"),
+        build_packet("!Setr", "200"),
+    ]
 
 
 def test_mode_change_requires_matching_readback(device):
@@ -412,3 +443,84 @@ def test_mode_readback_ignores_interleaved_flow_packets(device):
     device._serial.write = interleave_flow
     assert device.set_stream_mode(StreamMode.ON) is True
     assert device._serial.mode == StreamMode.ON
+
+
+def test_mode_write_response_is_read_before_query(device):
+    connection = device._serial
+    connection.mode = StreamMode.ON
+    original_write = connection.write
+    original_read = connection.read_until
+    actions = []
+
+    def delayed_mode_change(packet):
+        if packet.startswith(b"!StrmOff"):
+            actions.append("write mode")
+            connection.writes.append(packet)
+            connection.pending.append(response("Strm", "Off"))
+            return len(packet)
+        if packet.startswith(b"?Strm"):
+            actions.append("query mode")
+        return original_write(packet)
+
+    def read_mode_response(terminator):
+        packet = original_read(terminator)
+        if packet == response("Strm", "Off") and connection.mode == StreamMode.ON:
+            actions.append("receive write response")
+            connection.mode = StreamMode.OFF
+        return packet
+
+    connection.write = delayed_mode_change
+    connection.read_until = read_mode_response
+    assert device.set_stream_mode(StreamMode.OFF) is True
+    assert actions == ["write mode", "receive write response", "query mode"]
+
+
+def test_mode_readback_still_runs_without_write_response(device):
+    assert device.set_stream_mode(StreamMode.OFF) is True
+    assert device._serial.writes == [
+        build_packet("!Strm", "Off"),
+        build_packet("?Strm"),
+    ]
+
+
+def test_ram_write_off_waits_for_possible_response_before_next_query(device):
+    connection = device._serial
+    original_write = connection.write
+    original_read = connection.read_until
+    actions = []
+    ram_write_sent = False
+
+    def track_write(packet):
+        nonlocal ram_write_sent
+        if packet.startswith(b"!Setr"):
+            actions.append("write setpoint")
+            ram_write_sent = True
+        elif packet.startswith(b"?Setr"):
+            actions.append("query setpoint")
+        return original_write(packet)
+
+    def track_read(terminator):
+        packet = original_read(terminator)
+        if ram_write_sent and not packet:
+            actions.append("wait for possible response")
+        return packet
+
+    connection.write = track_write
+    connection.read_until = track_read
+    assert device.set_setpoint_ram(200) is True
+    device.get_setpoint_ram()
+    assert actions == ["write setpoint", "wait for possible response", "query setpoint"]
+
+
+def test_ram_write_off_accepts_a_write_response(device):
+    original_write = device._serial.write
+
+    def write_with_response(packet):
+        result = original_write(packet)
+        if packet.startswith(b"!Setr"):
+            device._serial.pending.append(response("Sinv", "200"))
+        return result
+
+    device._serial.write = write_with_response
+    assert device.set_setpoint_ram(200) is True
+    assert not device._serial.pending

@@ -132,9 +132,10 @@ class SmartTrak:
     def _warn_blocked_write(message: str) -> None:
         warnings.warn(f"Command blocked: {message}", StreamCommandWarning, stacklevel=3)
 
-    def _send_write(self, name: str, value: str) -> bool:
+    def _send_write(self, name: str, value: str, *, clear_input: bool = True) -> bool:
         try:
-            self._reset_input()
+            if clear_input:
+                self._reset_input()
             self._send("!" + name, value)
         except (serial.SerialException, ProtocolError):
             return False
@@ -152,22 +153,22 @@ class SmartTrak:
     def _write(
         self, name: str, value: str = "", *, response: str | None = None
     ) -> bool:
-        if self._streaming:
-            self._warn_blocked_write(
-                "stop the flow stream before issuing other commands"
-            )
+        mode = StreamMode.ON if self._streaming else self.get_stream_mode()
+        if not self._send_write(name, value, clear_input=mode != StreamMode.ON):
             return False
-        mode = self.get_stream_mode()
-        if mode == StreamMode.ON:
-            self._warn_blocked_write(
-                "turn streaming off before issuing a write command"
-            )
-            return False
-        if not self._send_write(name, value):
-            return False
-        # Echo mode acknowledges writes. Zero has no documented response.
-        if mode == StreamMode.ECHO and response is not None:
+        # The device sends Sinv for a Setr write, including in stream mode.
+        # Wait before issuing another command so its response is not discarded.
+        if response is not None and (
+            mode == StreamMode.ECHO or (mode == StreamMode.ON and name == "Setr")
+        ):
             self._read_matching(response)
+        elif mode == StreamMode.OFF and name == "Setr" and response is not None:
+            # Off mode need not respond to writes. Give the device a bounded
+            # interval before a subsequent query; readback is still required.
+            try:
+                self._read_matching(response)
+            except CommunicationTimeout:
+                pass
         return True
 
     @staticmethod
@@ -281,6 +282,12 @@ class SmartTrak:
         mode = StreamMode(mode)
         if not self._send_write("Strm", mode.value):
             return False
+        # Off mode may not echo writes. Allow time for any Strm response before
+        # querying, so a read command is not sent immediately after the write.
+        try:
+            self._read_matching("Strm")
+        except CommunicationTimeout:
+            pass
         actual_mode = self.get_stream_mode()
         if actual_mode != mode:
             raise ProtocolError(
