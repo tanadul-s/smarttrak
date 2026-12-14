@@ -45,7 +45,7 @@ def main() -> None:
                     raise RuntimeError(
                         "Could not send the command to turn streaming on"
                     )
-                print("Stream mode: On")
+            print("Stream mode: On")
 
             if not mfc.set_setpoint_ram(args.setpoint):
                 raise RuntimeError("Could not send the RAM setpoint command")
@@ -66,13 +66,13 @@ def main() -> None:
                         raise RuntimeError(
                             "Could not send the stream mode restore command"
                         )
-                    print(f"Stream mode restored: {previous_mode.value}")
                 except Exception as restore_error:
                     if original_error is None:
                         raise
                     original_error.add_note(
                         f"Stream mode restoration also failed: {restore_error}"
                     )
+        print(f"Final stream mode: {previous_mode.value}")
     finally:
         mfc.close()
 

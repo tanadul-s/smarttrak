@@ -32,7 +32,7 @@ def main() -> None:
                     raise RuntimeError(
                         "Could not send the command to turn streaming off"
                     )
-                print("Stream mode: Off")
+            print("Stream mode: Off")
 
             if not mfc.set_setpoint_ram(args.setpoint):
                 raise RuntimeError("Could not send the RAM setpoint command")
@@ -41,11 +41,15 @@ def main() -> None:
             while True:
                 actual = mfc.get_setpoint_ram()
                 if isclose(actual, args.setpoint, rel_tol=1e-6, abs_tol=1e-6):
-                    print(f"RAM setpoint confirmed: {actual}")
+                    print(f"RAM setpoint: {actual}")
+                    print("RAM setpoint readback matches the requested value.")
                     break
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    print(f"RAM setpoint: {actual}; requested value not confirmed")
+                    print(f"RAM setpoint: {actual}")
+                    print(
+                        "Readback did not match within 5 seconds; the setting is not confirmed."
+                    )
                     break
                 sleep(min(0.25, remaining))
         finally:
@@ -56,13 +60,13 @@ def main() -> None:
                         raise RuntimeError(
                             "Could not send the stream mode restore command"
                         )
-                    print(f"Stream mode restored: {previous_mode.value}")
                 except Exception as restore_error:
                     if original_error is None:
                         raise
                     original_error.add_note(
                         f"Stream mode restoration also failed: {restore_error}"
                     )
+        print(f"Final stream mode: {previous_mode.value}")
     finally:
         mfc.close()
 

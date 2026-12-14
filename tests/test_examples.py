@@ -50,7 +50,7 @@ def load_stream_off_example():
     return module
 
 
-def test_stream_off_example_restores_mode(monkeypatch):
+def test_stream_off_example_restores_mode(monkeypatch, capsys):
     from smarttrak import FlowUnit, StreamMode
 
     example = load_stream_off_example()
@@ -90,9 +90,18 @@ def test_stream_off_example_restores_mode(monkeypatch):
     monkeypatch.setattr(example.sys, "argv", ["example", "test", "200"])
     example.main()
     assert device.actions == ["open", StreamMode.OFF, 200.0, StreamMode.ON, "close"]
+    assert capsys.readouterr().out.splitlines() == [
+        "Configured unit: SCC_PER_MINUTE",
+        "Original stream mode: On",
+        "Stream mode: Off",
+        "Requested setpoint: 200.0",
+        "RAM setpoint: 200.0",
+        "RAM setpoint readback matches the requested value.",
+        "Final stream mode: On",
+    ]
 
 
-def test_stream_on_example_restores_mode(monkeypatch):
+def test_stream_on_example_restores_mode(monkeypatch, capsys):
     from smarttrak import FlowUnit, StreamMode
 
     example = load_setpoint_example()
@@ -132,3 +141,12 @@ def test_stream_on_example_restores_mode(monkeypatch):
     monkeypatch.setattr(example.sys, "argv", ["example", "test", "200"])
     example.main()
     assert device.actions == ["open", StreamMode.ON, 200.0, StreamMode.OFF, "close"]
+    assert capsys.readouterr().out.splitlines() == [
+        "Configured unit: SCC_PER_MINUTE",
+        "Original stream mode: Off",
+        "Stream mode: On",
+        "Requested setpoint: 200.0",
+        "RAM setpoint: 200.0",
+        "RAM setpoint readback matches the requested value.",
+        "Final stream mode: Off",
+    ]
