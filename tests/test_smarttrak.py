@@ -179,10 +179,13 @@ def test_stream_restores_previous_mode(device, previous):
         ):
             device.get_flow()
     assert device._serial.mode == previous
-    assert device._serial.writes[-2:] == [
-        build_packet("!Strm", previous.value),
-        build_packet("?Strm"),
-    ]
+    if previous == StreamMode.ON:
+        assert not any(packet.startswith(b"!Strm") for packet in device._serial.writes)
+    else:
+        assert device._serial.writes[-2:] == [
+            build_packet("!Strm", previous.value),
+            build_packet("?Strm"),
+        ]
 
 
 def test_stream_restores_after_exception(device):

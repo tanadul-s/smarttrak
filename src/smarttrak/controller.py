@@ -322,18 +322,19 @@ class SmartTrak:
         if self._streaming:
             self._block_stream_command("a flow stream is already active")
         previous = self.get_stream_mode()
+        mode_change_attempted = False
         try:
-            # FLOW selects flow-only output. Select it before enabling streaming.
-            if previous == StreamMode.ON and not self.set_stream_mode(StreamMode.OFF):
-                raise SmartTrakError("failed to disable streaming")
+            # FLOW selects flow-only output, including when streaming is already on.
             self.get_flow()
-            if not self.set_stream_mode(StreamMode.ON):
-                raise SmartTrakError("failed to enable streaming")
+            if previous != StreamMode.ON:
+                mode_change_attempted = True
+                if not self.set_stream_mode(StreamMode.ON):
+                    raise SmartTrakError("failed to enable streaming")
             self._streaming = True
             yield self._flow_iterator()
         finally:
             self._streaming = False
-            if not self.set_stream_mode(previous):
+            if mode_change_attempted and not self.set_stream_mode(previous):
                 raise SmartTrakError("failed to restore the previous stream mode")
 
     def _flow_iterator(self) -> Iterator[float]:
